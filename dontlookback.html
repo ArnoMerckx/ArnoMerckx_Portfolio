@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Don't Look Back · Arno Merckx</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav><a href="index.html">Arno Merckx</a><span><a href="dave.html">D.A.V.E.</a><a href="shifthappens.html">Shift Happens</a><a href="dontlookback.html">Don't Look Back</a><a href="diceroller.html">Dice</a></span></nav>
+<main>
+<header>
+<small>Horror</small>
+<h1>Don't Look Back</h1>
+<p class="lead">You walk a straight forest path at night. Things happen behind you that make you want to turn around, and turning around kills you.</p>
+</header>
+<figure><img src="media/dontlookback/atmosphere.jpg" alt="A lantern and a shovel in a dark forest under stars"><figcaption>The start of the walk</figcaption></figure>
+<figure class="slot" data-src="media/dontlookback/atmosphere.mp4"><div><b>To capture</b><p>20 seconds of walking with lantern, forest ambience and fog. Keep the sound on.</p><small>save as media/dontlookback/atmosphere.mp4</small></div></figure>
+<figure class="slot" data-src="media/dontlookback/lookback.mp4"><div><b>To capture</b><p>Slowly turn the camera so the distortion builds, then turn forward again.</p><small>save as media/dontlookback/lookback.mp4</small></div></figure>
+
+<h2>Making the rule felt before it kills</h2>
+<p>As the view turns away from forward, lens distortion, chromatic aberration, vignette, desaturation and grain build along a curve. It rises quickly and fades slowly, so a glance still leaves a mark.</p>
+<figure class="code"><figcaption>Fast in, slow out <span>PlayerLookBackDistortion.cs</span></figcaption><pre><code>private void Update()
+{
+    float targetIntensity = CalculateTargetIntensity();
+
+    float smoothTime = targetIntensity &gt; currentIntensity
+        ? fadeInTime
+        : fadeOutTime;
+
+    currentIntensity = Mathf.SmoothDamp(
+        currentIntensity,
+        targetIntensity,
+        ref intensityVelocity,
+        smoothTime
+    );
+
+    ApplyIntensity(currentIntensity);
+}</code></pre></figure>
+
+<h2>My scare tool</h2>
+<p>Scares are sequences of ScriptableObject steps (sound, light, animation, wait for the player to stop or look) wired together in a graph editor. Lanes can split to run in parallel and merge again.</p>
+<figure class="slot" data-src="media/dontlookback/tool.png"><div><b>To capture</b><p>The Scare Sequence Editor with a sequence that splits and merges.</p><small>save as media/dontlookback/tool.png</small></div></figure>
+<figure class="slot" data-src="media/dontlookback/tool-to-game.mp4"><div><b>To capture</b><p>Show a graph in the editor, then the same scare playing in game.</p><small>save as media/dontlookback/tool-to-game.mp4</small></div></figure>
+<figure class="code"><figcaption>Merge nodes: wait for all lanes, or take the first <span>ScareEventManager.cs</span></figcaption><pre><code>private bool TryEnterNode(
+    LaneExecution lane,
+    ScareSequenceGraphNode node,
+    string sourceNodeId)
+{
+    int incomingCount = incomingByNode.TryGetValue(node.id, out HashSet&lt;string&gt; incoming)
+        ? incoming.Count
+        : 0;
+
+    if (incomingCount &lt;= 1)
+        return executedNodes.Add(node.id);
+
+    if (!arrivalsByMerge.TryGetValue(node.id, out HashSet&lt;string&gt; arrivals))
+    {
+        arrivals = new HashSet&lt;string&gt;();
+        arrivalsByMerge[node.id] = arrivals;
+    }
+
+    if (!string.IsNullOrEmpty(sourceNodeId))
+        arrivals.Add(sourceNodeId);
+
+    if (node.mergeWaitMode == ScareMergeWaitMode.AllLanes &amp;&amp;
+        arrivals.Count &lt; incomingCount)
+    {
+        return false;
+    }
+
+    if (!executedNodes.Add(node.id))
+        return false;
+
+    if (node.mergeWaitMode == ScareMergeWaitMode.AnyLane &amp;&amp;
+        node.stopOtherLanesOnMerge)
+    {
+        StopCompetingLanes(lane.Id, node.id);
+    }
+
+    return true;
+}</code></pre></figure>
+
+<h2>Pacing the scares</h2>
+<p>Each check has a small chance to start a scare. Every miss raises the chance up to a cap, and a hit resets it. Timing stays unpredictable without long dead stretches being left purely to luck.</p>
+<figure class="code"><figcaption>Rising spawn chance <span>ScareEventManager.cs</span></figcaption><pre><code>public bool TryStartRandomScare()
+{
+    if (playerDistance == null)
+        return false;
+
+    float currentDistance = playerDistance.DistanceTravelled;
+    FindEligibleScares(currentDistance);
+
+    if (eligibleScares.Count == 0)
+        return false;
+
+    float maximumChance = Mathf.Max(
+        initialSpawnChancePercent,
+        maximumSpawnChancePercent);
+    if (Random.value * 100f &gt;= currentSpawnChancePercent)
+    {
+        currentSpawnChancePercent = Mathf.Min(
+            currentSpawnChancePercent + spawnChanceIncreasePercent,
+            maximumChance);
+        return false;
+    }
+
+    ScareSequence selectedScare =
+        eligibleScares[Random.Range(0, eligibleScares.Count)];
+
+    currentSpawnChancePercent = initialSpawnChancePercent;
+
+    if (!selectedScare.canRepeat)
+        playedNonRepeatScares.Add(selectedScare);
+
+    activeScares.Add(selectedScare);
+    StartCoroutine(InvokeSequence(selectedScare));
+    return true;
+}</code></pre></figure>
+</main>
+<script src="media.js"></script>
+</body>
+</html>

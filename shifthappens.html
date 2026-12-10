@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shift Happens · Arno Merckx</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav><a href="index.html">Arno Merckx</a><span><a href="dave.html">D.A.V.E.</a><a href="shifthappens.html">Shift Happens</a><a href="dontlookback.html">Don't Look Back</a><a href="diceroller.html">Dice</a></span></nav>
+<main>
+<header>
+<small>Desktop window system</small>
+<h1>Shift Happens</h1>
+<p class="lead">A workday played on ShiftOS, an in-game computer. Evidence, reports and delegation live in separate apps that you keep open side by side, as on a real desktop.</p>
+</header>
+<figure><img src="media/shifthappens/desktop.png" alt="ShiftOS with the Swarms, BlamePoint and TickTock windows open"><figcaption>Three apps open at once, each listed on the taskbar</figcaption></figure>
+<figure><img src="media/shifthappens/office.png" alt="An office desk with a monitor, keyboard and wall clock"><figcaption>The desk where the shift happens</figcaption></figure>
+<figure class="slot" data-src="media/shifthappens/windows.mp4"><div><b>To capture</b><p>Open several apps, switch focus, drag, resize, minimise, maximise and restore from the taskbar.</p><small>save as media/shifthappens/windows.mp4</small></div></figure>
+
+<h2>Windows that behave together</h2>
+<p>WindowManager is a plain C# class that owns every window's state and their order. Focusing a window moves it to the front of the list, and the list is also the draw order.</p>
+<figure class="code"><figcaption>Opening, or bringing back, an app <span>WindowManager.cs</span></figcaption><pre><code>public WindowState Launch(string appId)
+{
+    AppRegistration registration = registry.Get(appId);
+
+    if (!states.TryGetValue(appId, out WindowState state))
+    {
+        state = new WindowState(registration.Definition);
+
+        Rect bounds = WindowBounds.ConstrainNormalRect(state.NormalRect, state.MinimumSize, workAreaSize);
+
+        state.OpenNormally(bounds);
+        states.Add(appId, state);
+        windows.Add(state);
+    }
+    else
+    {
+        if (!state.IsOpen)
+            windows.Add(state);
+
+        state.Show();
+    }
+
+    Focus(appId);
+    return state;
+}</code></pre></figure>
+<figure class="code"><figcaption>One focused window <span>WindowManager.cs</span></figcaption><pre><code>public void Focus(string appId)
+{
+    if (string.IsNullOrWhiteSpace(appId))
+        throw new ArgumentException("An application ID is required.", nameof(appId));
+
+    if (!states.TryGetValue(appId, out WindowState state))
+        throw new KeyNotFoundException($"Application has not been launched: {appId}.");
+
+    if (!state.IsOpen || state.IsMinimized)
+        throw new InvalidOperationException("Only an open, visible window can receive focus.");
+
+    for (int i = 0; i &lt; windows.Count; i++)
+        windows[i].SetFocused(false);
+
+    state.SetFocused(true);
+
+    windows.Remove(state);
+    windows.Add(state);
+}</code></pre></figure>
+<p>Closing or minimising the focused window hands focus to the next visible one, so the desktop never feels stuck.</p>
+<figure class="code"><figcaption>Minimise <span>WindowManager.cs</span></figcaption><pre><code>public void MinimizeWindow(string appId)
+{
+    WindowState state = GetWindow(appId);
+
+    if (!state.IsOpen)
+        throw new InvalidOperationException("Only an open window can be minimized.");
+
+    if (state.IsMinimized)
+        return;
+
+    bool wasFocused = state.IsFocused;
+    state.Minimize();
+
+    if (wasFocused)
+        FocusFrontmostVisibleWindow();
+}</code></pre></figure>
+<figure class="code"><figcaption>Passing focus on <span>WindowManager.cs</span></figcaption><pre><code>private void FocusFrontmostVisibleWindow()
+{
+    for (int i = windows.Count - 1; i &gt;= 0; i--)
+    {
+        WindowState candidate = windows[i];
+
+        if (candidate.IsOpen &amp;&amp; !candidate.IsMinimized)
+        {
+            Focus(candidate.AppId);
+            return;
+        }
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Clicking a taskbar entry <span>WindowManagerController.cs</span></figcaption><pre><code>public void ActivateRunningWindow(string appId)
+{
+    RequireVisibleDesktop();
+
+    if (manager == null)
+        throw new InvalidOperationException("Launch a window before activating a running entry.");
+
+    WindowState state = manager.GetWindow(appId);
+
+    if (!state.IsOpen)
+        return;
+
+    TryCancelPointerOperation();
+
+    if (state.IsMinimized)
+        manager.RestoreMinimizedWindow(appId);
+    else
+        manager.Focus(appId);
+
+    RefreshViews();
+}</code></pre></figure>
+<figure class="code"><figcaption>Keeping the screen in step with the state <span>WindowManagerController.cs</span></figcaption><pre><code>private void RefreshViews()
+{
+    for (int i = 0; i &lt; manager.Windows.Count; i++)
+    {
+        WindowState state = manager.Windows[i];
+        BaseWindow view = views[state.AppId];
+
+        view.ApplyState(state);
+        view.transform.SetAsLastSibling();
+    }
+
+    WindowsChanged?.Invoke();
+}</code></pre></figure>
+
+<h2>Staying usable at any size</h2>
+<p>Windows keep a minimum size and are held inside the work area, including after a resolution change.</p>
+<figure class="code"><figcaption>Window bounds <span>WindowBounds.cs</span></figcaption><pre><code>public static Rect ConstrainNormalRect(
+    Rect requested, Vector2 minimumSize, Vector2 workAreaSize)
+{
+    if (!IsFinite(requested.x) || !IsFinite(requested.y) || !IsPositiveSize(requested.size))
+    {
+        throw new ArgumentOutOfRangeException(nameof(requested), "Window bounds must be finite with positive size.");
+    }
+
+    if (!IsPositiveSize(minimumSize))
+    {
+        throw new ArgumentOutOfRangeException(nameof(minimumSize), "Minimum size must be finite and positive.");
+    }
+
+    if (!IsPositiveSize(workAreaSize))
+    {
+        throw new ArgumentOutOfRangeException(nameof(workAreaSize), "Work area must be finite and positive.");
+    }
+
+    float width = Mathf.Max(minimumSize.x, Mathf.Min(requested.width, workAreaSize.x));
+
+    float height = Mathf.Max(minimumSize.y, Mathf.Min(requested.height, workAreaSize.y));
+
+    float x = width &gt; workAreaSize.x ? workAreaSize.x - width : Mathf.Clamp(requested.x, 0f, workAreaSize.x - width);
+
+    float y = height &gt; workAreaSize.y ? 0f : Mathf.Clamp(requested.y, 0f, workAreaSize.y - height);
+
+    return new Rect(x, y, width, height);
+}</code></pre></figure>
+<figure class="code"><figcaption>When the screen changes <span>WindowManager.cs</span></figcaption><pre><code>public bool SetWorkAreaSize(Vector2 newSize)
+{
+    ValidateWorkAreaSize(newSize, nameof(newSize));
+
+    if (workAreaSize.Equals(newSize))
+        return false;
+
+    workAreaSize = newSize;
+
+    foreach (WindowState state in states.Values)
+    {
+        if (state.IsMaximized)
+        {
+            state.SetMaximizedRect(new Rect(Vector2.zero, newSize));
+        }
+        else
+        {
+            Rect bounds = WindowBounds.ConstrainNormalRect(state.NormalRect, state.MinimumSize, newSize);
+
+            state.SetNormalRect(bounds);
+        }
+    }
+
+    return true;
+}</code></pre></figure>
+
+<h2>One Back button, several meanings</h2>
+<p>Escape undoes the most local thing first: an active drag or resize, then an open dropdown, then a focused text field. Only if none of those apply does the game handle it.</p>
+<figure class="code"><figcaption>Layered back handling <span>WindowManagerController.cs</span></figcaption><pre><code>public bool TryConsumeBack()
+{
+    if (!CanHandlePointerEvents)
+        return false;
+
+    if (TryCancelPointerOperation())
+        return true;
+
+    if (manager == null)
+        return false;
+
+    for (int i = manager.Windows.Count - 1; i &gt;= 0; i--)
+    {
+        WindowState state = manager.Windows[i];
+
+        if (!state.IsOpen || state.IsMinimized || !views.TryGetValue(state.AppId, out BaseWindow view))
+        {
+            continue;
+        }
+
+        foreach (TMP_Dropdown dropdown in view.GetComponentsInChildren&lt;TMP_Dropdown&gt;())
+        {
+            if (!dropdown.IsExpanded)
+                continue;
+
+            dropdown.Hide();
+            return true;
+        }
+    }
+
+    EventSystem eventSystem = EventSystem.current;
+
+    if (eventSystem == null || eventSystem.currentSelectedGameObject == null)
+    {
+        return false;
+    }
+
+    TMP_InputField input = eventSystem.currentSelectedGameObject.GetComponentInParent&lt;TMP_InputField&gt;();
+
+    if (input == null || !input.isActiveAndEnabled || !input.isFocused || !input.transform.IsChildOf(windowLayer))
+    {
+        return false;
+    }
+
+    input.OnCancel(new BaseEventData(eventSystem));
+    eventSystem.SetSelectedGameObject(null);
+    return true;
+}</code></pre></figure>
+
+<h2>Adding an app</h2>
+<p>Each app is a definition plus a window prefab and content prefab. The registry validates the list at startup, so a broken or duplicate entry fails immediately.</p>
+<figure class="code"><figcaption>App registration <span>AppRegistry.cs</span></figcaption><pre><code>public AppRegistry(List&lt;AppRegistration&gt; entries)
+{
+    if (entries == null)
+        throw new ArgumentNullException(nameof(entries));
+
+    for (int i = 0; i &lt; entries.Count; i++)
+    {
+        AppRegistration entry = entries[i];
+
+        if (entry == null)
+            throw new ArgumentException($"Registration {i} is null.", nameof(entries));
+
+        if (entry.Definition == null)
+            throw new ArgumentException($"Registration {i} needs an application definition.", nameof(entries));
+
+        entry.Definition.Validate();
+
+        if (entry.WindowPrefab == null)
+            throw new ArgumentException($"Registration {i} needs a window prefab.", nameof(entries));
+
+        string appId = entry.Definition.AppId;
+
+        if (registrations.ContainsKey(appId))
+            throw new ArgumentException($"Duplicate application ID: {appId}.", nameof(entries));
+
+        registrations.Add(appId, entry);
+    }
+}</code></pre></figure>
+</main>
+<script src="media.js"></script>
+</body>
+</html>

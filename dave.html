@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>D.A.V.E. · Arno Merckx</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav><a href="index.html">Arno Merckx</a><span><a href="dave.html">D.A.V.E.</a><a href="shifthappens.html">Shift Happens</a><a href="dontlookback.html">Don't Look Back</a><a href="diceroller.html">Dice</a></span></nav>
+<main>
+<header>
+<small>Largest project, in development</small>
+<h1>D.A.V.E.</h1>
+<p class="lead">Spells you have to research through rune puzzles, then use against enemies that decide what to do and a boss with readable attacks.</p>
+</header>
+<figure><img src="media/dave/hub.jpg" alt="The hub at sunset with trees and a fenced platform"><figcaption>The hub</figcaption></figure>
+<figure class="slot" data-src="media/dave/combat.mp4"><div><b>To capture</b><p>A fight with two or three slimes using different kinds of spell.</p><small>save as media/dave/combat.mp4</small></div></figure>
+
+<h2>Spell research</h2>
+<p>A spell is discovered by placing elements into a connected rune layout. Each element has its own bonding rules, and you have a limited number of each.</p>
+<figure class="slot" data-src="media/dave/research.mp4"><div><b>To capture</b><p>Solve one rune puzzle, including one wrong placement.</p><small>save as media/dave/research.mp4</small></div></figure>
+<figure class="code"><figcaption>Placing a rune: every refusal has a reason <span>RunicPuzzleState.cs</span></figcaption><pre><code>public RunicPuzzleActionStatus TryPlace(string slotId, ElementDefinition element)
+{
+    RunicPuzzleActionStatus slotStatus = CheckSlotId(slotId);
+
+    if (slotStatus != RunicPuzzleActionStatus.Succeeded)
+    {
+        return slotStatus;
+    }
+
+    if (assignedElementsBySlotId.ContainsKey(slotId))
+    {
+        return RunicPuzzleActionStatus.SlotOccupied;
+    }
+
+    if (element == null)
+    {
+        return RunicPuzzleActionStatus.NullElement;
+    }
+
+    string elementId = element.ElementId;
+
+    if (string.IsNullOrWhiteSpace(elementId) || !string.Equals(elementId, elementId.Trim(), StringComparison.Ordinal))
+    {
+        return RunicPuzzleActionStatus.InvalidElementId;
+    }
+
+    if (!Inventory.TryGetQuantity(elementId, out _))
+    {
+        return RunicPuzzleActionStatus.ElementNotInInventory;
+    }
+
+    ElementDefinition placedDefinition = FindPlacedDefinition(elementId);
+
+    if (placedDefinition != null &amp;&amp; placedDefinition != element)
+    {
+        return RunicPuzzleActionStatus.ConflictingElementDefinition;
+    }
+
+    int remainingQuantity = GetRemainingQuantity(elementId);
+
+    if (remainingQuantity &lt;= 0)
+    {
+        return RunicPuzzleActionStatus.NoRemainingRunes;
+    }
+
+    assignedElementsBySlotId.Add(slotId, element);
+    remainingQuantitiesByElementId[elementId] = remainingQuantity - 1;
+
+    RaiseChanged(RunicPuzzleStateChange.Placed(slotId, element));
+
+    return RunicPuzzleActionStatus.Succeeded;
+}</code></pre></figure>
+<figure class="code"><figcaption>Each broken rule reports its own issue <span>ElementRuleEvaluator.cs</span></figcaption><pre><code>var issues = new List&lt;RunicValidationIssue&gt;();
+
+foreach (string slotId in orderedSlotIds)
+{
+    if (!slotDataById.TryGetValue(slotId, out SlotEvaluationData slotData) || !assignedElementsBySlotId.TryGetValue(slotId, out ElementDefinition element) || element == null)
+    {
+        continue;
+    }
+
+    AddActiveBondBelowMinimumIssue(slotData, element, issues);
+    AddActiveBondAboveMaximumIssue(slotData, element, issues);
+    AddRequiredActiveNeighborIssue(slotData, element, issues);
+    AddActiveNeighborCountIssues(slotData, element, issues);
+    AddEndpointNotConnectedIssues(slotData, element, issues);
+    AddConnectedNeighborUnoccupiedIssue(slotData, element, issues);
+    AddDisallowedIncidentConnectionTypeIssues(slotData, element, issues);
+    AddIncidentConnectionMustBeInactiveIssues(slotData, element, issues);
+}</code></pre></figure>
+
+<h2>Designing puzzles that can be solved</h2>
+<p>My editor tool searches each puzzle for solutions. It places a rune, prunes branches that can no longer succeed and works in small batches so a search can be limited or stopped.</p>
+<figure class="slot" data-src="media/dave/designer.png"><div><b>To capture</b><p>The Runic Puzzle Designer window with a puzzle and its solver result.</p><small>save as media/dave/designer.png</small></div></figure>
+<figure class="code"><figcaption>Backtracking solver, one batch at a time <span>RunicPuzzleSolverRun.cs</span></figcaption><pre><code>public bool Step(int nodeBudget)
+{
+    if (nodeBudget &lt; 1)
+    {
+        throw new ArgumentOutOfRangeException(nameof(nodeBudget), nodeBudget, "Node budget must be at least 1.");
+    }
+
+    if (IsFinished)
+    {
+        return true;
+    }
+
+    if (!started)
+    {
+        Start();
+    }
+
+    int nodesThisStep = 0;
+
+    while (nodesThisStep &lt; nodeBudget)
+    {
+        if (frames.Count == 0)
+        {
+            Finish(RunicSolverStopReason.Exhausted);
+            return true;
+        }
+
+        SearchFrame frame = frames.Peek();
+
+        // Undo the previous choice at this level before trying its next candidate.
+        if (frame.PlacedElement != null)
+        {
+            RequireSuccess(state.TryRemove(frame.SlotId));
+            frame.PlacedElement = null;
+        }
+
+        if (!frame.TryTakeNextCandidate(state, out ElementDefinition element))
+        {
+            frames.Pop();
+            continue;
+        }
+
+        // Limits are checked only when another placement is really pending, so a search that
+        // would end without further placements is still reported as Exhausted.
+        if (nodesVisited &gt;= settings.MaxNodes)
+        {
+            Finish(RunicSolverStopReason.NodeLimit);
+            return true;
+        }
+
+        if (ReadClock() - startMilliseconds &gt;= settings.MaxSearchMilliseconds)
+        {
+            Finish(RunicSolverStopReason.TimeLimit);
+            return true;
+        }
+
+        nodesThisStep++;
+        nodesVisited++;
+
+        RequireSuccess(state.TryPlace(frame.SlotId, element));
+        frame.PlacedElement = element;
+
+        if (state.AllSlotsOccupied)
+        {
+            // The complete validator is the only authority for a witness.
+            if (state.ValidateComplete().IsValidComplete)
+            {
+                solutions.Add(new RunicSolverSolution(state.AssignedElementsBySlotId));
+
+                // Truncated on purpose: the count then means "at least N".
+                if (solutions.Count &gt;= settings.MaxSolutions)
+                {
+                    Finish(RunicSolverStopReason.SolutionLimit);
+                    return true;
+                }
+            }
+
+            continue;
+        }
+
+        // Safe pruning: DefinitelyInvalid is proven to exclude every completion (U17 soundness).
+        // Undetermined and unresolved issues are never used to prune.
+        if (state.EvaluatePartial().Status == RunicPartialFeasibilityStatus.DefinitelyInvalid)
+        {
+            continue;
+        }
+
+        SearchFrame child = CreateFrameForNextSlot();
+
+        if (child != null)
+        {
+            frames.Push(child);
+        }
+    }
+
+    return false;
+}</code></pre></figure>
+
+<h2>Casting</h2>
+<p>Each way of casting (projectile, catapult, ground hazard, trap, area pulse, buff) is its own ScriptableObject. A new mechanic is one new class, and spells just reference it.</p>
+<figure class="code"><figcaption>The contract <span>SpellCastBehaviour.cs</span></figcaption><pre><code>public abstract class SpellCastBehaviour : ScriptableObject
+{
+    public abstract void Cast(SpellCastContext context);
+}</code></pre></figure>
+<figure class="code"><figcaption>One implementation: ground hazard <span>GroundHazardCastBehaviour.cs</span></figcaption><pre><code>public override void Cast(SpellCastContext context)
+{
+    if (hazardPrefab == null || context.Caster == null || context.Spell == null)
+    {
+        Debug.LogWarning("Ground hazard requires a prefab, caster, and spell.", this);
+        return;
+    }
+
+    Vector3 probeOrigin = context.Caster.transform.position + Vector3.up;
+
+    if (context.Caster.TryGetComponent(out CharacterController controller))
+    {
+        probeOrigin =controller.transform.TransformPoint(controller.center);
+    }
+
+    if (!Physics.Raycast(probeOrigin, Vector3.down, out RaycastHit hit, groundProbeDistance, groundLayers, QueryTriggerInteraction.Ignore))
+    {
+        return;
+    }
+
+    if (Vector3.Angle(hit.normal, Vector3.up) &gt; 45f)
+        return;
+
+    PersistentSpellHazard hazard = Instantiate(hazardPrefab, hit.point + hit.normal * 0.1f, Quaternion.FromToRotation(Vector3.up, hit.normal));
+
+    hazard.Initialize(context.Caster, context.Spell);
+}</code></pre></figure>
+
+<h2>Enemy decisions</h2>
+<p>Every action is scored. The best one normally wins, but a profile can allow a near-best choice now and then. The random source is seeded, so a surprising decision can be reproduced.</p>
+<figure class="slot" data-src="media/dave/debug.png"><div><b>To capture</b><p>The enemy debug overlay showing action scores during a fight.</p><small>save as media/dave/debug.png</small></div></figure>
+<figure class="code"><figcaption>Choosing an action <span>EnemyDecisionController.cs</span></figcaption><pre><code>private int SelectEntryIndex(int activeEntryIndex, float hysteresis)
+{
+    LastSelectionChanceRoll = -1f;
+    LastNearBestSelectionRoll = -1f;
+    LastUsedNearBestChoice = false;
+
+    int deterministicSelection = EnemyActionSelector.SelectBestEntryIndex(candidates, activeEntryIndex, hysteresis);
+
+    if (activeEntryIndex &gt;= 0 || context == null || context.Profile == null || selectionRandom == null || context.Profile.NearBestSelectionChance &lt;= 0f)
+    {
+        return deterministicSelection;
+    }
+
+    LastSelectionChanceRoll = (float)selectionRandom.NextDouble();
+
+    if (LastSelectionChanceRoll &gt;= context.Profile.NearBestSelectionChance)
+    {
+        return deterministicSelection;
+    }
+
+    LastNearBestSelectionRoll = (float)selectionRandom.NextDouble();
+
+    LastUsedNearBestChoice = true;
+
+    return EnemyActionSelector.SelectNearBestEntryIndex(candidates, context.Profile.NearBestScoreTolerance, LastNearBestSelectionRoll);
+}</code></pre></figure>
+<p>Enemies reserve a melee opening before attacking, so a group does not hit all at once.</p>
+<figure class="code"><figcaption>Melee reservation <span>EncounterCombatDirector.cs</span></figcaption><pre><code>public bool TryReserveMelee(EnemyContext owner, out MeleeReservation reservation)
+{
+    reservation = null;
+
+    RemoveInvalidReservations();
+
+    if (!IsEligibleOwner(owner))
+        return false;
+
+    if (meleeReservations.TryGetValue(owner, out reservation))
+    {
+        if (reservation != null &amp;&amp; reservation.IsHeld)
+            return true;
+
+        meleeReservations.Remove(owner);
+        reservation = null;
+    }
+
+    if (CountHeldReservations() &gt;= OrdinaryMeleeOpportunityCount)
+    {
+        return false;
+    }
+
+    reservation = new MeleeReservation(this, owner);
+    meleeReservations.Add(owner, reservation);
+
+    return true;
+}</code></pre></figure>
+
+<h2>Boss fight</h2>
+<p>Sweep, slam and laser share one timing model: wind-up, active, recovery. Animation events drive the changes, with a time limit as a fallback so a missed event cannot freeze the boss.</p>
+<figure class="slot" data-src="media/dave/boss.mp4"><div><b>To capture</b><p>The boss: one sweep, one slam and one laser, with knockback.</p><small>save as media/dave/boss.mp4</small></div></figure>
+<figure class="code"><figcaption>Attack phases <span>BossAttackPhaseMachine.cs</span></figcaption><pre><code>public bool Tick(float deltaTime, bool waitsForEvents)
+{
+    if (IsComplete)
+        return false;
+
+    if (!float.IsNaN(deltaTime) &amp;&amp; deltaTime &gt; 0f)
+        PhaseElapsed += deltaTime;
+
+    float duration = Phase == BossAttackPhase.Windup ? windupDuration : Phase == BossAttackPhase.Active ? activeDuration : recoveryDuration;
+
+    bool gated = waitsForEvents &amp;&amp; (Phase == BossAttackPhase.Windup || Phase == BossAttackPhase.Active);
+    bool requested = Phase == BossAttackPhase.Windup ? activeRequested : Phase == BossAttackPhase.Active &amp;&amp; recoveryRequested;
+
+    bool mayAdvance = PhaseElapsed &gt;= duration &amp;&amp; (!gated || requested || PhaseElapsed &gt;= duration + eventGrace);
+
+    if (!mayAdvance)
+        return false;
+
+    Phase = Phase == BossAttackPhase.Windup ? BossAttackPhase.Active : Phase == BossAttackPhase.Active ? BossAttackPhase.Recovery : BossAttackPhase.Complete;
+
+    PhaseElapsed = 0f;
+    activeRequested = false;
+    recoveryRequested = false;
+
+    return true;
+}</code></pre></figure>
+<p>The arms move fast enough to skip past the player between two frames, so the hit volume samples the path in steps.</p>
+<figure class="code"><figcaption>Sweeping the hit volume <span>AttackHitVolume.cs</span></figcaption><pre><code>private void LateUpdate()
+{
+    if (!armed)
+        return;
+
+    ReadPose(out Vector3 currentA, out Vector3 currentB);
+    Vector3 motion = (currentA - previousA) + (currentB - previousB);
+
+    float travel = Mathf.Max(Vector3.Distance(previousA, currentA), Vector3.Distance(previousB, currentB));
+    int steps = AttackSweepMath.StepCount(travel, maxStepLength, maxStepsPerFrame);
+
+    for (int i = 0; i &lt; steps &amp;&amp; armed; i++)
+    {
+        float t = AttackSweepMath.StepFraction(i, steps);
+        Sample(Vector3.Lerp(previousA, currentA, t), Vector3.Lerp(previousB, currentB, t), motion);
+    }
+
+    previousA = currentA;
+    previousB = currentB;
+}</code></pre></figure>
+</main>
+<script src="media.js"></script>
+</body>
+</html>

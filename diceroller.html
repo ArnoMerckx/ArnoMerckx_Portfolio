@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dice: from throw to result · Arno Merckx</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav><a href="index.html">Arno Merckx</a><span><a href="dave.html">D.A.V.E.</a><a href="shifthappens.html">Shift Happens</a><a href="dontlookback.html">Don't Look Back</a><a href="diceroller.html">Dice</a></span></nav>
+<main>
+<header>
+<small>Dice Roller package and 3 Monkeys</small>
+<h1>Dice: from throw to result</h1>
+<p class="lead">Dice Roller is my reusable package for physical dice from D4 to D100. 3 Monkeys is a game of Pietjesbak, a Belgian dice game, that builds on it with a cup you throw yourself.</p>
+</header>
+<figure><img src="media/diceroller/tray_presenting.png" alt="All dice types resting in the tray"><figcaption>Dice Roller: every die type presented after a roll</figcaption></figure>
+<figure class="slot" data-src="media/3monkeys/table.png"><div><b>To capture</b><p>3 Monkeys: the table with cup, dice, chalk and score.</p><small>save as media/3monkeys/table.png</small></div></figure>
+<figure class="slot" data-src="media/3monkeys/throw.mp4"><div><b>To capture</b><p>Drag the cup, tip the dice out, let them settle, reroll one die and accept.</p><small>save as media/3monkeys/throw.mp4</small></div></figure>
+
+<h2>Which face is on top?</h2>
+<p>Each die carries a table of face normals and values. The result is whichever face points most upward, or downward for the D4. A die leaning on an edge returns nothing instead of a guess.</p>
+<figure><img src="media/diceroller/faces_montage.png" alt="Close-up of die faces"><figcaption>Face reading check across the set</figcaption></figure>
+<figure class="code"><figcaption>Reading a settled die <span>DieBody.cs</span></figcaption><pre><code>public bool TryReadFace(float minConfidence, out int rawValue, out float confidence)
+{
+    rawValue = -1;
+    confidence = 0f;
+    if (!HasFaces) return false;
+
+    Vector3 axis = readsBottomFace ? Vector3.down : Vector3.up;
+    Vector3 local = transform.InverseTransformDirection(axis).normalized;
+    float best = -2f;
+    int bestIndex = -1;
+    for (int i = 0; i &lt; faces.Length; i++)
+    {
+        float dot = Vector3.Dot(faces[i].Normal, local);
+        if (dot &gt; best) { best = dot; bestIndex = i; }
+    }
+    if (bestIndex &lt; 0) return false;
+    confidence = best;
+    if (best &lt; minConfidence) return false;
+    rawValue = faces[bestIndex].Value;
+    return true;
+}</code></pre></figure>
+<p>Dice that leave the tray, never settle or stop cocked are thrown again, with a limit on attempts so a roll always ends.</p>
+<figure class="code"><figcaption>Evaluate, recover or resolve <span>DiceRollSession.cs</span></figcaption><pre><code>private void EvaluateRoll()
+{
+    bool timedOut = rollElapsed &gt;= cfg.RollTimeout;
+    bool allStable = true;
+    foreach (var d in dice)
+    {
+        if (tray.IsOutside(d.Rb.position)) Flag(d, "escaped the tray");
+        bool stable = d.Stable &gt;= cfg.StableDuration;
+        if (!stable)
+        {
+            allStable = false;
+            if (timedOut) Flag(d, "did not settle within " + cfg.RollTimeout.ToString("0.#") + "s");
+        }
+    }
+
+    bool anyFlagged = AnyFlagged();
+    if (allStable &amp;&amp; !anyFlagged)
+    {
+        foreach (var d in dice)
+        {
+            if (!d.Body.TryReadFace(cfg.FaceConfidence, out int raw, out float conf))
+                Flag(d, "settled in an ambiguous (cocked) orientation, confidence " + conf.ToString("0.00"));
+            else d.RawValue = raw;
+        }
+        anyFlagged = AnyFlagged();
+    }
+
+    if (anyFlagged)
+    {
+        recoveryAttempts++;
+        if (recoveryAttempts &gt; cfg.MaxRecoveryAttempts)
+        {
+            Fail(DiceRollErrorCode.RollFailed, "The roll could not be resolved after " + cfg.MaxRecoveryAttempts +
+                " recovery attempt(s): a die " + lastFailureReason + ".");
+            return;
+        }
+        foreach (var d in dice)
+        {
+            if (!d.Flagged) continue;
+            Throw(d, true);
+        }
+        if (timedOut) rollElapsed = 0f;
+        return;
+    }
+
+    if (allStable) Resolve();
+}</code></pre></figure>
+<p>A D100 is two physical dice combined into one result.</p>
+<figure class="code"><figcaption>Turning physics into values <span>DiceRollSession.cs</span></figcaption><pre><code>private void Resolve()
+{
+    var values = new List&lt;int&gt;(logical.Count);
+    foreach (var l in logical)
+    {
+        int v;
+        switch (l.Type)
+        {
+            case DiceType.D10: v = DiceRules.NormalizeD10(l.Main.RawValue); break;
+            case DiceType.D100: v = DiceRules.CombinePercentile(l.Main.RawValue, l.Tens.RawValue); break;
+            default: v = l.Main.RawValue; break;
+        }
+        values.Add(v);
+    }
+    DiceRollResult built;
+    try { built = DiceRollResult.Create(Id, Request, values); }
+    catch (Exception e) { Fail(DiceRollErrorCode.RollFailed, "Settled dice produced an invalid value: " + e.Message, e); return; }
+
+    // Values are final and frozen here. Everything after only moves kinematic bodies.
+    result = built;
+    foreach (var d in dice)
+    {
+        d.Rb.linearVelocity = Vector3.zero;
+        d.Rb.angularVelocity = Vector3.zero;
+        d.Rb.isKinematic = true;
+        d.MoveStart = d.Rb.position;
+    }
+    LayoutPresentation();
+    moveElapsed = 0f;
+    SetState(DiceRollState.Resolving);
+}</code></pre></figure>
+
+<h2>Requesting a throw in a game</h2>
+<p>3 Monkeys asks for three D6 before the player touches anything, so the dice are already waiting in the cup.</p>
+<figure class="code"><figcaption>Preparing the next roll <span>PietjesbakRollController.cs</span></figcaption><pre><code>var request = new DiceRollRequest(new[] { new DiceGroup(DiceType.D6, 3) }, "Pietjesbak", isFinalRoll ? DismissalMode.Timer : DismissalMode.Input, resultDuration);
+
+activeSession = await service.SetupRollAsync(request);</code></pre></figure>
+<p>Dragging the cup toward the tray tilts it. Past the launch angle the lid collider opens and the physics does the throwing.</p>
+<figure class="code"><figcaption>Tipping the cup <span>DiceCupDragToRoll.cs</span></figcaption><pre><code>if (currentTilt &gt;= launchTiltAngle &amp;&amp; rollController != null)
+{
+    throwStarted = true;
+    OpenLid();
+    rollController.RequestCupThrow(Vector3.zero);
+}</code></pre></figure>
+<figure class="code"><figcaption>Throwing whatever is staged in the cup <span>DiceRollSession.cs</span></figcaption><pre><code>public void RollFromCup(Vector3 horizontalLaunchVelocity)
+{
+    if (state != DiceRollState.Ready &amp;&amp;
+        state != DiceRollState.CupReady)
+    {
+        throw new DiceRollException(DiceRollErrorCode.InvalidState, "RollFromCup() is only valid while Ready or CupReady (state is " + state + ").");
+    }
+
+    // On the initial roll, every die was prepared in the cup.
+    if (state == DiceRollState.Ready &amp;&amp; cupStagedDice.Count == 0)
+        cupStagedDice.AddRange(dice);
+
+    if (cupStagedDice.Count == 0)
+    {
+        throw new DiceRollException(DiceRollErrorCode.InvalidState, "No dice are staged in the cup.");
+    }
+
+    foreach (PhysDie die in cupStagedDice)
+        ThrowFromCup(die, horizontalLaunchVelocity);
+
+    cupStagedDice.Clear();
+    rollElapsed = 0f;
+    accumulator = 0f;
+    SetState(DiceRollState.Rolling);
+}</code></pre></figure>
+
+<h2>Resolving it in the game</h2>
+<p>The game code awaits the session and reads three values. Pietjesbak's own rules then decide what they are worth, so the dice package knows nothing about them.</p>
+<figure class="code"><figcaption>Throw, then wait for the player to accept <span>PietjesbakRollController.cs</span></figcaption><pre><code>session.ResultsAvailable += HandleResultsAvailable;
+session.StateChanged += HandleSessionStateChanged;
+
+if (useCupLaunch)
+    session.RollFromCup(horizontalLaunchVelocity);
+else
+    session.Roll();
+
+UpdateRerollControls();
+
+// The session remains open while the player rerolls or accepts the result.
+DiceRollResult acceptedResult = await session.Completion;</code></pre></figure>
+<figure class="code"><figcaption>Naming the roll <span>PietjesbakRollRules.cs</span></figcaption><pre><code>public static PietjesbakRollCategory Classify(int first, int second, int third)
+{
+    ValidateFace(first, nameof(first));
+    ValidateFace(second, nameof(second));
+    ValidateFace(third, nameof(third));
+
+    if (first == 1 &amp;&amp; second == 1 &amp;&amp; third == 1)
+        return PietjesbakRollCategory.DrieApen;
+
+    bool hasFour = first == 4 || second == 4 || third == 4;
+    bool hasFive = first == 5 || second == 5 || third == 5;
+    bool hasSix = first == 6 || second == 6 || third == 6;
+
+    if (hasFour &amp;&amp; hasFive &amp;&amp; hasSix)
+        return PietjesbakRollCategory.SoixanteNeuf;
+
+    if (first == second &amp;&amp; second == third)
+        return PietjesbakRollCategory.Zand;
+
+    return PietjesbakRollCategory.Ordinary;
+}</code></pre></figure>
+<p>Rerolls reuse the same session: the chosen dice move back into the cup and only those are thrown again.</p>
+<figure class="code"><figcaption>Rerolling one die <span>PietjesbakRollController.cs</span></figcaption><pre><code>public void RequestSingleDieReroll(int logicalDieIndex)
+{
+    if (!CanReroll() || activeRerollBudget.SingleDieRerollsRemaining &lt;= 0)
+        return;
+
+    if (logicalDieIndex &lt; 0 || logicalDieIndex &gt; 2)
+    {
+        Debug.LogWarning("Pietjesbak die index must be 0, 1, or 2.", this);
+        return;
+    }
+
+    try
+    {
+        if (cupInteraction != null)
+            cupInteraction.CloseLid();
+
+        activeSession.StageDiceForCupReroll(logicalDieIndex);
+        activeRerollBudget.TryUseSingleDieReroll();
+        UpdateRerollControls();
+    }
+    catch (DiceRollException exception)
+    {
+        Debug.LogError($"Single-die reroll failed ({exception.Code}): {exception.Message}", this);
+    }
+}</code></pre></figure>
+</main>
+<script src="media.js"></script>
+</body>
+</html>
